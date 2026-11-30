@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """DevBox 版本卸载与残留清理。
 
-为「已安装版本」提供跨工具（java/node/python/php/maven/mysql/redis）的统一卸载能力，
+为「已安装版本」提供跨工具（java/node/python/php/maven/mysql/redis/neo4j）的统一卸载能力，
 并在卸载前扫描、卸载时清理各类**残留**，避免留下孤立服务、进程、目录与缓存：
 
-- **Windows 服务**：MySQL / Redis 按版本注册的服务（``MySQL80_*`` / ``Redis_*``）；
-- **运行中进程**：mysqld.exe / redis-server.exe 中属于该版本的实例；
+- **Windows 服务**：MySQL / Redis 按版本注册的服务（``MySQL80_*`` / ``Redis_*``），
+  以及 Neo4j 官方固定的服务名 ``neo4j``；
+- **运行中进程**：mysqld.exe / redis-server.exe / java.exe(Neo4j) 中属于该版本的实例；
 - **版本安装目录**：``<runtime_dir>/<tool>/<ver>``（含 MySQL 的 data 子目录）；
-- **实例配置目录**：``<runtime_dir>/mysql/<ver>``、``<runtime_dir>/redis/<ver>``；
+- **实例配置目录**：``<runtime_dir>/mysql/<ver>``、``<runtime_dir>/redis/<ver>``、
+  ``<runtime_dir>/neo4j-instances/<ver>``；
 - **下载缓存**：``<cache_dir>`` 下文件名含版本号的 zip；
 - **激活标记**：若被卸载版本是当前激活版本，清除 current 并交由上层重写 shim；
 - **用户环境变量（C 盘注册表）**：``*_HOME`` 写在 ``HKCU\\Environment``（位于 C 盘），
@@ -23,15 +25,17 @@
 import shutil
 from pathlib import Path
 
-from app import env, mysqlsvc, redissvc
+from app import env, mysqlsvc, neo4jsvc, redissvc
 
 
 def _instance_dir(box, tool, ver):
-    """返回 MySQL / Redis 的实例配置目录；其他工具返回 None。"""
+    """返回服务型工具的实例配置目录；其他工具返回 None。"""
     if tool == "mysql":
         return mysqlsvc.instance_dir(box, ver)
     if tool == "redis":
         return redissvc.instance_dir(box, ver)
+    if tool == "neo4j":
+        return neo4jsvc.instance_dir(box, ver)
     return None
 
 
@@ -74,6 +78,13 @@ def scan_residuals(box, tool, ver):
         procs = redissvc.running_processes(box, ver)
         if procs:
             items.append(("运行中进程", "%d 个 redis-server" % len(procs)))
+    elif tool == "neo4j" and not is_system:
+        # 官方 Windows 服务名固定为 neo4j（多版本不能同时注册）
+        if neo4jsvc.service_installed(box, ver):
+            items.append(("Windows 服务", neo4jsvc.service_name(ver)))
+        procs = neo4jsvc.running_processes(box, ver)
+        if procs:
+            items.append(("运行中进程", "%d 个 Neo4j JVM" % len(procs)))
 
     # 2) 版本安装目录（system 来源不删）
     if record and record.get("path") and not is_system:
@@ -144,6 +155,15 @@ def uninstall(box, tool, ver, log_cb=None):
                     else:
                         warnings.append("服务卸载失败：%s" % res.get("message", ""))
                 redissvc.kill_version_processes(box, ver, log_cb)
+            elif tool == "neo4j":
+                if neo4jsvc.service_installed(box, ver):
+                    log("卸载 Windows 服务 %s ..." % neo4jsvc.service_name(ver))
+                    res = neo4jsvc.uninstall_service(box, ver, log_cb)
+                    if res.get("ok"):
+                        removed.append("服务 " + neo4jsvc.service_name(ver))
+                    else:
+                        warnings.append("服务卸载失败：%s" % res.get("message", ""))
+                neo4jsvc.kill_version_processes(box, ver, log_cb)
 
             # 2) 版本安装目录
             if record and record.get("path"):
