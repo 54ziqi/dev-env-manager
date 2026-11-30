@@ -4,15 +4,18 @@
 覆盖：
 - config.Box：默认值合并、mirror 默认 cn、安装记录增删查、当前版本、原子保存。
 - providers：build_urls 镜像/官方排序、install_markers、Adoptium 直链改写。
+- Redis 版本源：官方发行版与社区 Windows 构建的合并/过滤/排序/离线回退。
 - downloader：validate_zip_package（合法/错包/损坏）、unpack 路径遍历拦截、
-  download_any 多源回退与半成品清理（monkeypatch，不联网）。
+  源码包（tar.gz）拦截、download_any 多源回退与半成品清理（monkeypatch，不联网）。
+- redissvc：服务名/端口纯逻辑 + 新旧构建的 conf 编码与服务包装器识别。
 - shim：bat 渲染（%% 转义、tool/exe 替换）+ 真实 cmd 端到端 JAVA_HOME 注入（临时目录）。
 - mysqlsvc：service_name / instance_port / _sql_escape 纯逻辑。
-- gui：构造 App 的冒烟测试（验证界面可正常构建，含图标设置）。
+- 图形界面（PySide6）的冒烟与交互测试见 ``tests/test_ui.py``。
 
 运行：python -m unittest tests.test_devbox -v
 """
 import io
+import json
 import os
 import subprocess
 import sys
@@ -23,7 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import downloader, mysqlsvc, providers, shim  # noqa: E402
+from app import downloader, mysqlsvc, providers, redissvc, shim  # noqa: E402
 from app.config import Box  # noqa: E402
 
 
@@ -134,6 +137,111 @@ class TestProviders(unittest.TestCase):
         self.assertIn("/Adoptium/21/jdk/x64/windows/", mm[0])
 
 
+class TestRedisProvider(unittest.TestCase):
+    """Redis 版本源：官方发行版索引 + 社区 Windows 构建的合并逻辑。"""
+
+    def setUp(self):
+        self.provider = providers.PROVIDERS["redis"]
+        self._orig_get = providers._http_get
+
+    def tearDown(self):
+        providers._http_get = self._orig_get
+
+    def test_uses_community_build(self):
+        # 仅 6.0+ 走社区构建；3.x/4.x/5.x 仍是 tporadowski/MicrosoftArchive 移植版
+        self.assertFalse(self.provider.uses_community_build("3.2.100"))
+        self.assertFalse(self.provider.uses_community_build("5.0.14.1"))
+        self.assertTrue(self.provider.uses_community_build("6.0.17"))
+        self.assertTrue(self.provider.uses_community_build("8.10.3"))
+        self.assertFalse(self.provider.uses_community_build(""))
+        self.assertFalse(self.provider.uses_community_build("abc"))
+
+    def test_build_url_by_build_kind(self):
+        # 静态表命中：沿用移植版直链
+        self.assertIn("tporadowski", self.provider.build_url("5.0.14.1"))
+        # 社区构建：指向 redis-windows 的带服务包装器包
+        u = self.provider.build_url("8.10.3")
+        self.assertIn("redis-windows/redis-windows/releases/download/8.10.3/", u)
+        self.assertTrue(u.endswith("-Windows-x64-msys2-with-Service.zip"))
+        # 手输老版本号仍走 tporadowski 模板
+        self.assertIn("tporadowski", self.provider.build_url("4.0.14.2"))
+
+    def test_mirror_urls_are_prefixed(self):
+        official = self.provider.build_url("8.10.3")
+        mirrors = self.provider.mirror_urls("8.10.3", official)
+        self.assertTrue(mirrors)
+        for m in mirrors:
+            self.assertNotEqual(m, official)
+            self.assertTrue(m.endswith(official), m)
+        # 国内镜像偏好：镜像在前、官方兜底在末位
+        urls = self.provider.build_urls("8.10.3", "cn")
+        self.assertEqual(urls[-1], official)
+        self.assertIn("ghfast.top", urls[0])
+
+    def test_list_versions_merges_official_and_windows_build(self):
+        official_html = (
+            b"<a href='redis-8.10.3.tar.gz'>a</a>"
+            b"<a href='redis-6.0.17.tar.gz'>c</a>"
+            b"<a href='redis-9.9.9-rc1.tar.gz'>b</a>"
+        )
+        gh = json.dumps([
+            {"tag_name": "8.10.3", "assets": [
+                {"name": "Redis-8.10.3-Windows-x64-msys2.zip",
+                 "browser_download_url": "https://x/plain.zip", "size": 10},
+                {"name": "Redis-8.10.3-Windows-x64-msys2-with-Service.zip",
+                 "browser_download_url": "https://x/svc.zip", "size": 20},
+            ]},
+            {"tag_name": "6.0.17", "assets": [
+                {"name": "Redis-6.0.17-Windows-x64-msys2.zip",
+                 "browser_download_url": "https://x/6.zip", "size": 5},
+            ]},
+            # 官方索引页里没有的 tag（误打/预发布）必须被过滤
+            {"tag_name": "7.0.0", "assets": [
+                {"name": "Redis-7.0.0-Windows-x64-msys2.zip",
+                 "browser_download_url": "https://x/7.zip", "size": 5},
+            ]},
+        ]).encode("utf-8")
+
+        def fake_get(url):
+            return official_html if "download.redis.io" in url else gh
+
+        providers._http_get = fake_get
+        items = self.provider.list_versions()
+        vers = [i["ver"] for i in items]
+        self.assertIn("8.10.3", vers)
+        self.assertIn("6.0.17", vers)
+        self.assertIn("5.0.14.1", vers)
+        self.assertNotIn("7.0.0", vers)
+        # 从新到旧排序（新版在最前，离线静态老版本在最后）
+        self.assertEqual(vers[0], "8.10.3")
+        self.assertEqual(vers, sorted(vers, key=providers._ver_sort_key, reverse=True))
+        # 同版本优先 with-Service 包，并带资产大小
+        item = [i for i in items if i["ver"] == "8.10.3"][0]
+        self.assertTrue(item["url"].endswith("svc.zip"))
+        self.assertEqual(item["size"], 20)
+
+    def test_list_versions_filters_by_query(self):
+        providers._http_get = lambda url: None
+        vers = [i["ver"] for i in self.provider.list_versions("5.")]
+        self.assertEqual(vers, ["5.0.14.1"])
+
+    def test_list_versions_offline_fallback(self):
+        # 完全断网：保留静态表，且不抛异常
+        providers._http_get = lambda url: None
+        vers = [i["ver"] for i in self.provider.list_versions()]
+        self.assertEqual(vers, ["5.0.14.1", "4.0.14.3", "3.2.100"])
+
+    def test_official_page_parse_ignores_prerelease(self):
+        html = (
+            b"redis-8.10.3.tar.gz redis-8.8.0.tar.gz "
+            b"redis-8.8.4.tar.gz redis-9.0-rc1.tar.gz"
+        )
+        self.assertEqual(
+            providers._REDIS_OFFICIAL_VER_RE.findall(html.decode("utf-8")),
+            ["8.10.3", "8.8.0", "8.8.4"],
+        )
+
+
 class TestDownloader(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="devbox_dl_"))
@@ -159,6 +267,25 @@ class TestDownloader(unittest.TestCase):
         # 文件不存在
         with self.assertRaises(ValueError):
             downloader.validate_zip_package(self.tmp / "missing.zip", ["node.exe"])
+
+    def test_source_archive_rejected_with_hint(self):
+        # 官方 download.redis.io/releases/ 只给 tar.gz 源码包，必须给出可操作的中文提示
+        tgz = self.tmp / "redis-8.10.3.tar.gz"
+        tgz.write_bytes(b"\x1f\x8b\x08\x00rest-of-gzip")
+        with self.assertRaises(ValueError) as ctx:
+            downloader.validate_zip_package(tgz, ["redis-server.exe"])
+        self.assertIn("源码", str(ctx.exception))
+        self.assertIn("Windows", str(ctx.exception))
+
+        with self.assertRaises(ValueError):
+            downloader.unpack(tgz, self.tmp / "out_src")
+        self.assertFalse((self.tmp / "out_src").exists())
+
+        # 后缀被改成 .zip 也要靠魔数拦住（避免只靠文件名判断）
+        disguised = self.tmp / "redis.zip"
+        disguised.write_bytes(b"\x1f\x8b\x08\x00rest-of-gzip")
+        with self.assertRaises(ValueError):
+            downloader.validate_zip_package(disguised, [])
 
     def test_unpack_rejects_path_traversal(self):
         evil = self.tmp / "evil.zip"
@@ -233,25 +360,26 @@ class TestShim(unittest.TestCase):
         self.assertIn("%T%", text)
 
     def test_java_home_injection_end_to_end(self):
-        """临时中文目录 + GBK shim.cfg/bat，真实 cmd 运行，验证 JAVA_HOME 注入与中文路径。"""
+        """临时中文目录 + 系统代码页 shim.cfg/bat，真实 cmd 运行，验证 JAVA_HOME 注入与中文路径。"""
         tmp = Path(tempfile.mkdtemp(prefix="devbox_shim_"))
         try:
+            enc = shim._cmd_encoding()
             jdk = tmp / "环境管理" / "data" / "runtimes" / "java" / "21.0.1"
             mvnbin = tmp / "环境管理" / "data" / "runtimes" / "maven" / "3.9.9" / "bin"
             jdk.mkdir(parents=True)
             mvnbin.mkdir(parents=True)
             (mvnbin / "mvn.cmd").write_text(
-                "@echo off\r\necho JH=%JAVA_HOME%\r\n", encoding="gbk")
+                "@echo off\r\necho JH=%JAVA_HOME%\r\n", encoding="ascii")
             shim_dir = tmp / "shim"
             shim_dir.mkdir()
             (shim_dir / "shim.cfg").write_text(
                 "%s\nmaven_bin=%s\njava_home=%s\n" % (shim._CFG_HEADER, mvnbin, jdk),
-                encoding="gbk")
+                encoding=enc)
             bat = shim_dir / "mvn.bat"
             text = shim._render_bat("maven", "mvn.cmd").replace("\r\n", "\n").replace("\n", "\r\n")
-            bat.write_bytes(text.encode("gbk"))
+            bat.write_bytes(text.encode(enc))
             r = subprocess.run(["cmd", "/c", str(bat)], capture_output=True,
-                               text=True, encoding="gbk", errors="replace",
+                               text=True, encoding=enc, errors="replace",
                                cwd=str(shim_dir),
                                creationflags=subprocess.CREATE_NO_WINDOW)
             out = (r.stdout or "") + (r.stderr or "")
@@ -285,8 +413,8 @@ class TestMysqlsvc(unittest.TestCase):
         self.assertEqual(mysqlsvc._sql_escape("a'b"), "a\\'b")
         self.assertEqual(mysqlsvc._sql_escape("a\\b"), "a\\\\b")
 
-    def test_write_my_ini_gbk_chinese_path(self):
-        """回归：my.ini 必须 GBK 写入，含中文路径能被正确解码（非 UTF-8）。"""
+    def test_write_my_ini_chinese_path_encoding(self):
+        """回归：my.ini 编码跟随系统 ACP，含中文路径能被 mysqld 正确解码。"""
         tmp = Path(tempfile.mkdtemp(prefix="devbox_ini_"))
         try:
             box = Box(tmp / "box.json")
@@ -295,13 +423,15 @@ class TestMysqlsvc(unittest.TestCase):
             box.add_installed("mysql", "8.0.37", root, "download")
             ini = mysqlsvc.write_my_ini(box, "8.0.37")
             raw = ini.read_bytes()
-            # 按 GBK 解码得到正确中文路径
-            text = raw.decode("gbk")
+            # 按系统 ANSI 代码页（_ini_encoding）解码应得到正确中文路径
+            enc = mysqlsvc._ini_encoding()
+            text = raw.decode(enc)
             self.assertIn("环境管理", text)
             self.assertIn("basedir=%s" % str(root).replace("\\", "/"), text)
-            # 不是合法 UTF-8（证明以 GBK 写入，修复了 mysqld 读选项文件乱码）
-            with self.assertRaises(UnicodeDecodeError):
-                raw.decode("utf-8")
+            # 传统代码页（如 GBK）下不应是合法 UTF-8，防止 mysqld 按 ACP 误读
+            if enc != "utf-8":
+                with self.assertRaises(UnicodeDecodeError):
+                    raw.decode("utf-8")
         finally:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
@@ -316,11 +446,13 @@ class TestMysqlsvc(unittest.TestCase):
             box.add_installed("mysql", "8.0.37", root, "download")
             init_sql = root / "data" / "_devbox_reset.sql"
             ini = mysqlsvc.write_my_ini(box, "8.0.37", init_file=init_sql)
-            text = ini.read_bytes().decode("gbk")
+            text = ini.read_bytes().decode(mysqlsvc._ini_encoding())
             self.assertIn("init-file=%s" % str(init_sql).replace("\\", "/"), text)
             # 不传 init_file 时不应包含该行（重置后恢复干净配置）
             ini2 = mysqlsvc.write_my_ini(box, "8.0.37")
-            self.assertNotIn("init-file=", ini2.read_bytes().decode("gbk"))
+            self.assertNotIn(
+                "init-file=", ini2.read_bytes().decode(mysqlsvc._ini_encoding())
+            )
         finally:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
@@ -356,6 +488,198 @@ class TestMysqlsvc(unittest.TestCase):
             self.assertFalse(any(c.startswith("--defaults-file") for c in cmd))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestMysqlPassword(unittest.TestCase):
+    """root 密码修改/重置：逻辑分支与编排（外部命令打桩，不触碰真实 MySQL/服务）。"""
+
+    def setUp(self):
+        import shutil
+        self._shutil = shutil
+        self.tmp = Path(tempfile.mkdtemp(prefix="devbox_pwd_"))
+        self.box = Box(self.tmp / "box.json")
+        self.box.data["runtime_dir"] = str(self.tmp / "runtimes")
+        self.root = self.tmp / "runtimes" / "mysql" / "8.0.37"
+        (self.root / "bin").mkdir(parents=True)
+        (self.root / "bin" / "mysqld.exe").write_bytes(b"MZ")
+        (self.root / "data" / "mysql").mkdir(parents=True)
+        self.box.add_installed("mysql", "8.0.37", self.root, "download")
+
+        self._saved = {}
+        for name in ("_run", "_run_sql", "_service_exists", "_ensure_stopped",
+                     "start_service", "_wait_service_running", "_verify_password",
+                     "_apply_via_temp_instance", "_tail_text"):
+            self._saved[name] = getattr(mysqlsvc, name)
+
+    def tearDown(self):
+        for name, fn in self._saved.items():
+            setattr(mysqlsvc, name, fn)
+        self._shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ------------------------- 修改密码 ------------------------- #
+
+    def test_set_root_password_rejects_empty_new(self):
+        res = mysqlsvc.set_root_password(self.box, "8.0.37", "", "old")
+        self.assertFalse(res["ok"])
+        self.assertIn("不能为空", res["message"])
+
+    def test_set_root_password_builds_escaped_alter_user(self):
+        captured = {}
+        mysqlsvc._run_sql = lambda box, ver, sql, user, password, log_cb=None: (
+            captured.update(sql=sql, user=user, password=password) or (True, "")
+        )
+        res = mysqlsvc.set_root_password(
+            self.box, "8.0.37", "n3w'p\\w", "old'pwd"
+        )
+        self.assertTrue(res["ok"], res["message"])
+        self.assertEqual(captured["user"], "root")
+        self.assertEqual(captured["password"], "old'pwd")
+        self.assertIn(
+            "ALTER USER 'root'@'localhost' IDENTIFIED BY 'n3w\\'p\\\\w';",
+            captured["sql"],
+        )
+        self.assertIn("FLUSH PRIVILEGES;", captured["sql"])
+
+    def test_set_root_password_wrong_old_password_hints_reset(self):
+        mysqlsvc._run_sql = lambda *a, **k: (
+            False, "ERROR 1045 (28000): Access denied for user 'root'@'localhost'"
+        )
+        res = mysqlsvc.set_root_password(self.box, "8.0.37", "new", "wrong")
+        self.assertFalse(res["ok"])
+        self.assertIn("当前密码不正确", res["message"])
+        self.assertIn("重置密码", res["message"])
+
+    def test_set_root_password_generic_failure_returns_output(self):
+        mysqlsvc._run_sql = lambda *a, **k: (False, "ERROR 2002: Can't connect")
+        res = mysqlsvc.set_root_password(self.box, "8.0.37", "new", "old")
+        self.assertFalse(res["ok"])
+        self.assertIn("Can't connect", res["message"])
+
+    def test_set_root_password_exception_wrapped(self):
+        def boom(*a, **k):
+            raise ValueError("boom")
+        mysqlsvc._run_sql = boom
+        res = mysqlsvc.set_root_password(self.box, "8.0.37", "new", "old")
+        self.assertFalse(res["ok"])
+        self.assertIn("修改密码失败", res["message"])
+
+    def test_run_sql_masks_password_in_logs(self):
+        """回归：客户端命令日志必须掩码密码，明文不得进入日志。"""
+        mysqlsvc._run = lambda cmd, **k: (True, "log-line")
+        lines = []
+        mysqlsvc._run_sql(self.box, "8.0.37", "SELECT 1;", "root",
+                          "Sup3rSecret", log_cb=lines.append)
+        joined = "\n".join(lines)
+        self.assertNotIn("Sup3rSecret", joined)
+        self.assertIn("-p****", joined)
+
+    # ------------------------- 重置密码 ------------------------- #
+
+    def test_reset_rejects_empty_new(self):
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "")
+        self.assertFalse(res["ok"])
+        self.assertIn("不能为空", res["message"])
+
+    def test_reset_requires_initialized_datadir(self):
+        self._shutil.rmtree(self.root / "data" / "mysql")
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "new")
+        self.assertFalse(res["ok"])
+        self.assertIn("尚未初始化", res["message"])
+
+    def test_reset_blocked_when_datadir_occupied(self):
+        mysqlsvc._service_exists = lambda name: True
+        mysqlsvc._ensure_stopped = lambda *a, **k: False
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "new")
+        self.assertFalse(res["ok"])
+        self.assertIn("数据目录仍被占用", res["message"])
+        # 未启动任何实例，init SQL 必须已清理
+        self.assertFalse((self.root / "data" / "_devbox_reset.sql").exists())
+
+    def test_reset_service_flow_single_instance(self):
+        """已装服务：单实例流程 停->带 init-file 启动->验证->再停->恢复配置->再启动。"""
+        events = []
+        init_sql_seen = {}
+
+        def fake_start(box, ver, log_cb=None):
+            events.append("start")
+            sql_path = self.root / "data" / "_devbox_reset.sql"
+            if sql_path.exists():
+                init_sql_seen["text"] = sql_path.read_text(encoding="utf-8")
+            return {"ok": True, "message": ""}
+
+        mysqlsvc._service_exists = lambda name: True
+        mysqlsvc._ensure_stopped = lambda *a, **k: events.append("stop") or True
+        mysqlsvc.start_service = fake_start
+        mysqlsvc._wait_service_running = lambda name, timeout=30: True
+        mysqlsvc._verify_password = (
+            lambda box, ver, pwd, timeout=25: events.append("verify") or True
+        )
+
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "n3w'p\\w")
+        self.assertTrue(res["ok"], res["message"])
+        # init SQL：ALTER USER + 单引号/反斜杠转义
+        self.assertIn(
+            "ALTER USER 'root'@'localhost' IDENTIFIED BY 'n3w\\'p\\\\w';",
+            init_sql_seen.get("text", ""),
+        )
+        self.assertEqual(events, ["stop", "start", "verify", "stop", "start"])
+        # 收尾：my.ini 不再含 init-file，临时 SQL 已删除
+        self.assertNotIn(
+            "init-file=",
+            (self.root / "my.ini").read_bytes().decode(mysqlsvc._ini_encoding()),
+        )
+        self.assertFalse((self.root / "data" / "_devbox_reset.sql").exists())
+
+    def test_reset_without_service_uses_temp_instance(self):
+        """未装服务：回退临时实例改密，不起常驻服务。"""
+        temp_calls = []
+
+        def fake_temp(box, ver, mysqld, init_sql, new_pwd, log_cb=None):
+            temp_calls.append((Path(mysqld).name, Path(init_sql).exists(), new_pwd))
+            return True
+
+        mysqlsvc._service_exists = lambda name: False
+        mysqlsvc._ensure_stopped = lambda *a, **k: True
+        mysqlsvc._apply_via_temp_instance = fake_temp
+        mysqlsvc.start_service = lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("未装服务不应启动常驻服务")
+        )
+
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "Tmp@123")
+        self.assertTrue(res["ok"], res["message"])
+        self.assertEqual(temp_calls, [("mysqld.exe", True, "Tmp@123")])
+        self.assertFalse((self.root / "data" / "_devbox_reset.sql").exists())
+
+    def test_reset_failure_reports_error_log_tail(self):
+        mysqlsvc._service_exists = lambda name: True
+        mysqlsvc._ensure_stopped = lambda *a, **k: True
+        mysqlsvc.start_service = lambda *a, **k: {"ok": True, "message": ""}
+        mysqlsvc._wait_service_running = lambda *a, **k: True
+        mysqlsvc._verify_password = lambda *a, **k: False
+        mysqlsvc._tail_text = lambda path, max_chars=600: "err-detail"
+
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "Bad@123")
+        self.assertFalse(res["ok"])
+        self.assertIn("重置未成功", res["message"])
+        self.assertIn("err-detail", res["message"])
+        self.assertFalse((self.root / "data" / "_devbox_reset.sql").exists())
+
+    def test_reset_cleans_my_ini_when_exception_midflow(self):
+        """回归：改密中途异常也必须把 my.ini 恢复为无 init-file（否则 mysqld 起不来）。"""
+        def boom(*a, **k):
+            raise RuntimeError("start failed")
+
+        mysqlsvc._service_exists = lambda name: True
+        mysqlsvc._ensure_stopped = lambda *a, **k: True
+        mysqlsvc.start_service = boom
+
+        res = mysqlsvc.reset_root_password(self.box, "8.0.37", "new")
+        self.assertFalse(res["ok"])
+        self.assertNotIn(
+            "init-file=",
+            (self.root / "my.ini").read_bytes().decode(mysqlsvc._ini_encoding()),
+        )
+        self.assertFalse((self.root / "data" / "_devbox_reset.sql").exists())
 
 
 class TestRedissvc(unittest.TestCase):
@@ -454,8 +778,108 @@ class TestRedissvc(unittest.TestCase):
         self.assertIn("redis", TOOL_ORDER)
         urls = PROVIDERS["redis"].build_urls("5.0.14.1", "cn")
         self.assertTrue(urls)
-        self.assertTrue(urls[0].startswith("https://mirror.ghproxy.com/"))
+        # 国内镜像优先：加速前缀在前，GitHub 官方直链兜底在末位
+        self.assertTrue(urls[0].startswith("https://ghfast.top/https://github.com/"))
+        self.assertIn("github.com/tporadowski", urls[-1])
         self.assertEqual(PROVIDERS["redis"].bin_sub, "")
+
+    # ---------------- 社区 6.x+ Windows 构建（RedisService.exe） ----------------
+
+    def _register_modern(self, ver):
+        """登记一个带 RedisService.exe 的社区构建版本（模拟解压后的目录）。"""
+        root = self._register(ver)
+        (root / "RedisService.exe").write_bytes(b"MZ")
+        return root
+
+    def test_wrapper_detection_and_conf_encoding(self):
+        from app import redissvc
+
+        legacy = self._register("5.0.14.1")
+        modern = self._register_modern("8.10.3")
+        self.assertFalse(redissvc._uses_service_wrapper(legacy))
+        self.assertTrue(redissvc._uses_service_wrapper(modern))
+        self.assertEqual(redissvc._conf_encoding(self.box, "5.0.14.1"), "gbk")
+        self.assertEqual(redissvc._conf_encoding(self.box, "8.10.3"), "utf-8")
+        # 未登记的版本按移植版处理，不抛异常
+        self.assertEqual(redissvc._conf_encoding(self.box, "9.9.9"), "gbk")
+
+    def test_modern_build_conf_is_utf8_without_bom(self):
+        """原生 Redis 按 UTF-8 读 conf；GBK 会让中文路径变乱码导致启动失败。"""
+        from app import redissvc
+
+        self._register_modern("8.10.3")
+        conf = redissvc.write_conf(
+            self.box, "8.10.3", maxmemory_mb=256, password="p#1"
+        )
+        raw = conf.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        text = raw.decode("utf-8")
+        self.assertIn("maxmemory %d" % (256 * 1024 * 1024), text)
+        self.assertIn("requirepass p#1", text)
+        self.assertEqual(redissvc.read_maxmemory_mb(self.box, "8.10.3"), 256)
+        self.assertEqual(redissvc.read_password(self.box, "8.10.3"), "p#1")
+
+    def test_modern_install_uses_sc_create(self):
+        from app import redissvc
+
+        self._register_modern("8.10.3")
+        calls = []
+        orig_run = redissvc._run
+        try:
+            redissvc._run = lambda cmd, **k: (calls.append(cmd) or (True, ""))
+            res = redissvc.install_service(self.box, "8.10.3")
+        finally:
+            redissvc._run = orig_run
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(calls), 1)
+        cmd = calls[0]
+        # 社区构建 RedisService.exe 不认 install 子命令，必须 sc create 注册
+        self.assertEqual(cmd[:3], ["sc", "create", "Redis_8_10_3"])
+        binpath = cmd[cmd.index("binpath=") + 1]
+        self.assertIn("RedisService.exe", binpath)
+        self.assertIn("-c", binpath)
+        # 绝不能把 --service-install 传给原生 redis-server（会另起一个前台实例）
+        self.assertNotIn("--service-install", cmd)
+
+    def test_modern_start_treats_already_running_as_success(self):
+        """net start 在服务已在启动中会返回非 0（2182），需按真实状态判成功。"""
+        from app import redissvc
+
+        self._register_modern("8.10.3")
+        orig_run, orig_state = redissvc._run, redissvc._service_state
+        try:
+            redissvc._run = lambda *a, **k: (
+                False, "服务已经启动。\n请键入 NET HELPMSG 2182 以获得更多的帮助。"
+            )
+            redissvc._service_state = lambda name: 4
+            res = redissvc.start_service(self.box, "8.10.3")
+        finally:
+            redissvc._run, redissvc._service_state = orig_run, orig_state
+        self.assertTrue(res["ok"])
+        self.assertIn("已启动", res["message"])
+
+    def test_modern_stop_and_uninstall_use_net_and_sc_delete(self):
+        from app import redissvc
+
+        self._register_modern("8.10.3")
+        calls = []
+        orig = (redissvc._run, redissvc._service_exists, redissvc._wait_service_stopped)
+        try:
+            redissvc._run = lambda cmd, **k: (calls.append(cmd) or (True, ""))
+            redissvc._service_exists = lambda name: True
+            redissvc._wait_service_stopped = lambda *a, **k: True
+            res_stop = redissvc.stop_service(self.box, "8.10.3")
+            calls[:] = []
+            res_un = redissvc.uninstall_service(self.box, "8.10.3")
+        finally:
+            redissvc._run, redissvc._service_exists, redissvc._wait_service_stopped = orig
+        self.assertTrue(res_stop["ok"])
+        self.assertTrue(res_un["ok"])
+        joined = [" ".join(c) for c in calls]
+        self.assertTrue(any(c.startswith("net stop") for c in joined), joined)
+        # 包装器不认 uninstall 子命令，卸载走 sc delete
+        self.assertTrue(any(c.startswith("sc delete") for c in joined), joined)
+        self.assertFalse(any("--service-uninstall" in c for c in joined), joined)
 
 
 class TestUninstall(unittest.TestCase):
@@ -570,67 +994,31 @@ class TestEnvSync(unittest.TestCase):
 
 
 class TestGUISmoke(unittest.TestCase):
-    def test_app_constructs(self):
-        """构造 App 验证界面（含图标设置、各标签页）可正常构建，不进入主循环。"""
-        try:
-            import tkinter as tk
-            probe = tk.Tk()
-            probe.destroy()
-        except Exception:
-            self.skipTest("无可用图形显示环境，跳过 GUI 冒烟")
-        from app.gui import App
-        tmp = Path(tempfile.mkdtemp(prefix="devbox_gui_"))
-        box = Box(tmp / "box.json")
-        app = None
-        try:
-            app = App(box)
-            app.root.update_idletasks()
-            # 关键控件存在
-            self.assertTrue(hasattr(app, "notebook"))
-            self.assertTrue(hasattr(app, "progress"))
-            self.assertFalse(app._downloading)
-            # 切换到一个工具不应报错
-            app._select_tool(1)
-            app.root.update()
-        finally:
-            if app is not None:
-                try:
-                    app.root.destroy()
-                except Exception:
-                    pass
-            import shutil
-            shutil.rmtree(tmp, ignore_errors=True)
+    """旧 tkinter 界面已由 PySide6 界面替换，GUI 冒烟迁移至 tests/test_ui.py。"""
 
-    def test_temp_password_dialog_keeps_text_after_gc(self):
-        """回归：临时密码对话框的 StringVar 必须挂到 self，GC 后输入框仍显示密码。"""
-        try:
-            import tkinter as tk
-            probe = tk.Tk()
-            probe.destroy()
-        except Exception:
-            self.skipTest("无可用图形显示环境，跳过 GUI 冒烟")
-        import gc
-        from app.gui import App, _TempPasswordDialog
+    def test_legacy_tk_gui_removed(self):
+        """旧 Tk 实现应已彻底移除，入口指向新 UI 包。"""
+        import importlib.util
 
-        tmp = Path(tempfile.mkdtemp(prefix="devbox_tpwd_"))
-        box = Box(tmp / "box.json")
-        app = None
-        try:
-            app = App(box)
-            dlg = _TempPasswordDialog(app, "lKijpjohy3*_")
-            dlg.update_idletasks()
-            gc.collect()  # 触发对未持引用局部变量的回收（旧实现的变空点）
-            app.root.update()
-            self.assertEqual(dlg._entry.get(), "lKijpjohy3*_")
-            dlg.destroy()
-        finally:
-            if app is not None:
-                try:
-                    app.root.destroy()
-                except Exception:
-                    pass
-            import shutil
-            shutil.rmtree(tmp, ignore_errors=True)
+        spec = importlib.util.find_spec("app.gui")
+        self.assertIsNone(spec, "app/gui.py 应已删除")
+
+        spec_ui = importlib.util.find_spec("app.ui")
+        self.assertIsNotNone(spec_ui, "app/ui 包应存在")
+
+        # devbox 入口不再 import tkinter
+        import devbox
+
+        source = Path(devbox.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("import tkinter", source)
+        self.assertIn("app.ui", source)
+
+    def test_ui_package_exports_entry(self):
+        """新 UI 包对外暴露 run_gui 与 NOTICE_ATTR。"""
+        from app.ui import NOTICE_ATTR, run_gui
+
+        self.assertEqual(NOTICE_ATTR, "_devbox_startup_notice")
+        self.assertTrue(callable(run_gui))
 
 
 class TestEnsureAdmin(unittest.TestCase):
