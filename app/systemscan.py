@@ -1,6 +1,6 @@
 """系统已安装开发环境扫描（纯只读）。
 
-扫描本机系统上已经安装的 Java / Node.js / Python / PHP / Maven / MySQL，
+扫描本机系统上已经安装的 Java / Node.js / Python / PHP / Maven / MySQL / Neo4j，
 包括未配置环境变量、未加入 PATH 的安装，供 DevBox 注册后统一管理
 （切换版本、生成 shim 均复用现有机制，shim 的 ``bin_path`` 对任意根目录有效）。
 
@@ -42,10 +42,12 @@ _VER_PATTERNS = {
     "maven": (r"Apache Maven\s+(\S+)",),
     # mysql --version 可能是 "Distrib 5.7.42" 或 "Ver 8.0.37"，优先 Distrib
     "mysql": (r"Distrib\s+(\S+)", r"Ver\s+(\S+)"),
+    # neo4j version 输出形如 "neo4j 5.26.33" / "Neo4j 2026.10.2"
+    "neo4j": (r"(?i)neo4j\s+(\d+\.\d+(?:\.\d+)?)", r"\b(\d{4}\.\d+\.\d+)\b"),
 }
 
-# 版本探测命令行参数：java / maven 用 -version，其余用 --version。
-_VERSION_FLAGS = {"java": "-version", "maven": "-version"}
+# 版本探测命令行参数：java / maven 用 -version，neo4j 用 version，其余用 --version。
+_VERSION_FLAGS = {"java": "-version", "maven": "-version", "neo4j": "version"}
 
 # 各工具用于反推根目录/校验的环境变量。
 _ENV_HOME_VARS = {
@@ -55,6 +57,7 @@ _ENV_HOME_VARS = {
     "php": ("PHP_HOME",),
     "maven": ("MAVEN_HOME", "M2_HOME"),
     "mysql": ("MYSQL_HOME",),
+    "neo4j": ("NEO4J_HOME",),
 }
 
 # 常见安装目录 glob 模式。占位符：{pf}=Program Files，{pf86}=Program Files (x86)，
@@ -91,6 +94,12 @@ _GLOB_PATTERNS = {
     "mysql": (
         r"{pf}\MySQL\MySQL Server *",
         r"{pf86}\MySQL\MySQL Server *",
+    ),
+    "neo4j": (
+        r"C:\neo4j*",
+        r"{pf}\Neo4j\*",
+        r"{pf}\neo4j*",
+        r"{pf86}\Neo4j\*",
     ),
 }
 
@@ -241,6 +250,14 @@ def _path_root(tool):
     if not exe:
         return None
     exe_path = Path(exe)
+    # Neo4j 的主程序本身就是 .bat，可能被 DevBox 自己的 shim 转发脚本命中；
+    # shim 目录同级的 shim.cfg 是识别标记，命中则丢弃该候选，避免把 shim 目录
+    # 的父目录误判为安装根目录。
+    try:
+        if (exe_path.parent / "shim.cfg").is_file():
+            return None
+    except OSError:
+        pass
     return exe_path.parent.parent if provider.bin_sub else exe_path.parent
 
 
