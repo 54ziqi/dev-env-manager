@@ -5,10 +5,10 @@
    自动创建目录与默认配置）；
 2. 首次运行引导：确保 shim 目录已前置到系统 PATH，并扫描注册已存在的环境；
    **绝不自动下载任何内容**；
-3. 启动 tkinter 图形界面（``app.gui.run_gui``）。
+3. 启动 PySide6 图形界面（``app.ui.run_gui``）。
 
 引导流程整体用 try/except 包裹，避免因 PATH / 注册表异常导致界面无法启动。
-仅依赖 Python 标准库。
+业务层仅依赖 Python 标准库；界面层依赖 PySide6。
 """
 
 import sys
@@ -16,7 +16,6 @@ import traceback
 
 from app import systemscan
 from app.config import Box
-from app.gui import NOTICE_ATTR, run_gui
 from app.providers import PROVIDERS, TOOL_ORDER
 from app.shim import ensure_shim_in_path
 
@@ -140,6 +139,9 @@ def _bootstrap(box):
 
 
 def main():
+    # 界面层依赖在此处延迟导入：PySide6 缺失/损坏时由致命错误处理统一提示
+    from app.ui import NOTICE_ATTR, run_gui
+
     # 0) 运行时申请管理员权限（UAC）；提权成功则以管理员身份重启并退出当前进程
     _ensure_admin()
 
@@ -163,21 +165,22 @@ def main():
 
 def _show_fatal_error(exc):
     """致命错误时以中文弹窗提示（替代 PyInstaller 英文 traceback 弹窗）。"""
+    message = (
+        "开发环境管理器启动时发生错误，请将以下信息反馈给开发者：\n\n"
+        "%s\n\n"
+        "详细堆栈：\n%s" % (exc, traceback.format_exc()[-800:])
+    )
     try:
-        import tkinter as tk
-        from tkinter import messagebox
+        from PySide6.QtWidgets import QApplication, QMessageBox
 
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showerror(
-            "程序启动失败",
-            "开发环境管理器启动时发生错误，请将以下信息反馈给开发者：\n\n"
-            "%s\n\n"
-            "详细堆栈：\n%s" % (exc, traceback.format_exc()[-800:]),
+        app = QApplication.instance() or QApplication(sys.argv)
+        box = QMessageBox(
+            QMessageBox.Critical, "程序启动失败", message, QMessageBox.Ok
         )
-        root.destroy()
+        box.setWindowTitle("程序启动失败")
+        box.exec()
     except Exception:
-        # tkinter 也不可用，只能打印
+        # Qt 不可用（依赖缺失/图形环境异常），只能打印
         print("开发环境管理器启动失败：%s" % exc)
         print(traceback.format_exc())
 
