@@ -20,6 +20,9 @@ ENV_MAP = {
     "php": "PHP_HOME",
     "maven": "MAVEN_HOME",
     "mysql": "MYSQL_HOME",
+    # Neo4j 官方 Windows 安装手册要求把解压根目录设为 NEO4J_HOME；
+    # 服务层另外通过 NEO4J_CONF 指向实例目录（见 app.neo4jsvc）。
+    "neo4j": "NEO4J_HOME",
 }
 
 # 用户级环境变量所在的注册表子键（HKEY_CURRENT_USER\Environment）
