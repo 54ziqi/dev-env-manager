@@ -56,6 +56,12 @@ DEFAULT = {
     "cache_dir": "",
     "shim_dir": "",
     "mirror": "cn",         # 下载源："cn"=国内镜像优先（自动回退官方），"default"=官方源
+    # Neo4j 官方 dist.neo4j.org 在中国大陆被 CloudFront 按地区拦截且无国内镜像；
+    # 可选填一个可达的镜像/代理根地址，由 providers.apply_custom_download_base 前置。
+    "neo4j_download_base": "",
+    # 可选下载代理（HTTP/HTTPS 共用）。用于绕开地域封锁（如 Neo4j 官方 CDN）；
+    # 留空则尊重系统 HTTP_PROXY / HTTPS_PROXY 环境变量。
+    "download_proxy": "",
     "current": {},       # {tool: ver}
     "installed": {},     # {tool: [{"ver", "path", "source"}, ...]}
     "theme": "",         # 界面主题（light/dark），空串表示默认浅色
