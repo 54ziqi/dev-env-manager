@@ -1,6 +1,7 @@
 # ============================================================
 # DevBox .gitignore
-# 说明：仅发布「应用源码 + 测试 + 文档 + 版本化安装包」。
+# 说明：仅发布「应用源码 + 测试 + 文档」。
+#       二进制安装包（zip/exe）改由 Gitee Release 附件发布，不入库；
 #       反编译/反调试防护、签名私钥与打包工具链一律不上传。
 # ============================================================
 
@@ -35,16 +36,19 @@ tools/authsign.py
 _nsi_staging/
 build/
 
-# ---- 构建产物（发布包统一放 release/，dist 不入库）----
+# ---- 构建产物（二进制安装包由 Gitee Release 附件发布，不入库）----
 dist/
+*.zip
+*.exe
 
 # ---- 日志 ----
 *.log
 
-# ---- IDE / 操作系统 ----
+# ---- IDE / 操作系统 / Agent 内部数据 ----
 .trae/
 .vscode/
 .idea/
+.workbuddy-ai/
 Thumbs.db
 Desktop.ini
 
@@ -56,6 +60,26 @@ Desktop.ini
 测试截图/
 _dl_start.txt
 *.tmp
+_*.py
+_*.png
+_*.ps1
+_*.txt
 
 # ---- 本地设计文档（Word），不入库 ----
 *.docx
+
+# AI 工具 / 编辑器
+.workbuddy/
+.codebuddy/
+.claude/
+.cursor/
+# 虚拟环境与依赖
+node_modules/
+*.pyc
+*.pyo
+# 本地测试 / 验收 / 截图脚本与产物
+_deploy.py
+_e2e_*.py
+_register_gateway.py
+_shot_*.py
+_shot_*.png
