@@ -174,6 +174,27 @@ def instance_dir(box, ver):
     return Path(box.data["runtime_dir"]) / "mysql" / str(ver)
 
 
+def _ini_encoding():
+    """返回 my.ini 应使用的写入编码：跟随系统 ANSI 代码页（GetACP）。
+
+    mysqld 在 Windows 上按系统 ANSI 代码页解释选项文件内容，因此：
+
+    - ACP=936（传统中文环境）：用 mbcs（即 GBK）写入，中文路径不乱码；
+    - ACP=65001（系统开启「UTF-8 全球语言支持」）：必须用 UTF-8 写入。
+      此时若仍写 GBK，``环境管理`` 的 GBK 字节会被判为非法 UTF-8 而替换成
+      ``?``，basedir/datadir/log-error 全部失效，mysqld 在打开错误日志前就
+      静默退出（服务表现为“未报告错误”且 error.log 无任何记录）。
+    """
+    try:
+        import ctypes
+
+        if ctypes.windll.kernel32.GetACP() == 65001:
+            return "utf-8"
+    except Exception:  # noqa: BLE001 - 探测失败按传统中文环境处理
+        pass
+    return "mbcs"
+
+
 def write_my_ini(box, ver, init_file=None):
     """在实例目录生成（覆盖写入）my.ini，返回该 ini 的 Path。
 
@@ -181,9 +202,10 @@ def write_my_ini(box, ver, init_file=None):
     使用正斜杠，端口取 ``instance_port``。``init_file`` 不为空时额外写入
     ``init-file=...``（服务启动早期以超级用户执行其中的 SQL，用于重置密码）。
 
-    关键：必须用 GBK 写入。mysqld 在中文 Windows 上按系统 ANSI 代码页(936/GBK)
-    读取选项文件；若用 UTF-8，含中文的 basedir/datadir（如 D:\环境管理）会被
-    误解码成乱码，导致初始化报“Can't create directory / errmsg.sys 找不到 / 数据目录不可用”。
+    关键：编码必须跟随系统 ANSI 代码页（见 ``_ini_encoding``）。中文 Windows
+    默认 ACP=936 时相当于 GBK；系统开启 UTF-8 模式（ACP=65001）后必须改用
+    UTF-8，否则含中文的 basedir/datadir（如 D:\环境管理）会被误解码成乱码，
+    导致初始化报“Can't create directory / errmsg.sys 找不到 / 数据目录不可用”。
     """
     root = _version_root(box, ver)
     root_fwd = str(root).replace("\\", "/")
@@ -206,7 +228,7 @@ def write_my_ini(box, ver, init_file=None):
         "[client]\n"
         "port=%d\n"
     ) % (root_fwd, root_fwd, port, root_fwd, extra, port)
-    ini.write_text(content, encoding="gbk")
+    ini.write_text(content, encoding=_ini_encoding())
     return ini
 
 
@@ -298,6 +320,12 @@ def start_service(box, ver, log_cb=None):
     """启动服务：优先 ``net start <服务名>``，失败回退 ``sc start``。"""
     name = service_name(ver)
     try:
+        # 未安装时 net start 会报 2185「服务名无效」，提前给出可操作的中文提示
+        if not _service_exists(name):
+            return {
+                "ok": False,
+                "message": "服务 %s 尚未安装，请先点击「安装服务」。" % name,
+            }
         ok, output = _run(["net", "start", name], timeout=_TIMEOUT_NORMAL, log_cb=log_cb)
         if ok:
             return {"ok": True, "message": "服务 %s 已启动。" % name}
@@ -320,6 +348,12 @@ def stop_service(box, ver, log_cb=None):
     """停止服务：``net stop <服务名>``。"""
     name = service_name(ver)
     try:
+        # 未安装时 net stop 会报 2185「服务名无效」，提前给出可操作的中文提示
+        if not _service_exists(name):
+            return {
+                "ok": False,
+                "message": "服务 %s 尚未安装，请先点击「安装服务」。" % name,
+            }
         ok, output = _run(["net", "stop", name], timeout=_TIMEOUT_NORMAL, log_cb=log_cb)
         if ok:
             return {"ok": True, "message": "服务 %s 已停止。" % name}
@@ -704,6 +738,7 @@ def reset_root_password(box, ver, new_pwd, log_cb=None):
     if not new_pwd:
         return {"ok": False, "message": "新密码不能为空。"}
     init_sql = None
+    ini_dirty = False
     try:
         root = _version_root(box, ver)
         data = root / "data"
@@ -731,12 +766,14 @@ def reset_root_password(box, ver, new_pwd, log_cb=None):
         if has_service:
             # 2A) 让常驻服务加载 init-file 改密（单实例，杜绝 ibdata1 争用）
             write_my_ini(box, ver, init_file=init_sql)
+            ini_dirty = True
             start_service(box, ver, log_cb)
             _wait_service_running(name, timeout=40)
             applied = _verify_password(box, ver, new_pwd, timeout=30)
             # 3A) 去掉 init-file 并重启，避免每次开机重跑 ALTER USER，保持配置干净
             _ensure_stopped(box, ver, name, log_cb)
             write_my_ini(box, ver)
+            ini_dirty = False
             start_service(box, ver, log_cb)
             _wait_service_running(name, timeout=30)
         else:
@@ -757,6 +794,13 @@ def reset_root_password(box, ver, new_pwd, log_cb=None):
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "message": "重置密码失败：%s" % exc}
     finally:
+        if ini_dirty:
+            # 中途异常也要恢复干净配置：my.ini 不得残留指向已删 SQL 的 init-file，
+            # 否则 mysqld 下次启动会因找不到该文件而失败。
+            try:
+                write_my_ini(box, ver)
+            except Exception:  # noqa: BLE001
+                pass
         if init_sql is not None:
             try:
                 init_sql.unlink()
