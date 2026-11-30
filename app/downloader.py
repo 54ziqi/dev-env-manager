@@ -27,6 +27,66 @@ _HEADERS = {
     "User-Agent": "DevBox/1.0",
 }
 
+# 源码压缩包后缀：download.redis.io/releases/ 等官方页面只提供源码包，
+# 解压后是 C 源码而不是 Windows 可执行文件，必须在解压前就识别并拦下。
+_SOURCE_ARCHIVE_SUFFIXES = (
+    ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar",
+)
+
+# 可选下载代理（HTTP/HTTPS 共用）。为空时用 urllib 默认行为：尊重系统
+# HTTP_PROXY / HTTPS_PROXY 环境变量；非空时所有下载改走该代理。
+# 用途：Neo4j 官方 dist.neo4j.org 在中国大陆被 CloudFront 按地区拦截，
+# 用户若有可访问外网的代理 / VPN 的 HTTP 代理，填入即可直接下载绕开封锁。
+_PROXY = ""
+
+
+def set_proxy(proxy):
+    """设置下载代理地址（http/https 共用）。
+
+    空串 / None 表示关闭自定义代理，回退到系统代理环境变量。
+    仅接受 http/https 协议，其它协议一律忽略（避免误注入）。
+    """
+    global _PROXY
+    value = str(proxy or "").strip()
+    if value:
+        low = value.lower()
+        if not (low.startswith("http://") or low.startswith("https://")):
+            value = ""
+    _PROXY = value
+
+
+def _open_request(request, timeout):
+    """按当前代理设置打开请求：有自定义代理走 ProxyHandler，否则用默认（含系统代理环境变量）。"""
+    if _PROXY:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": _PROXY, "https": _PROXY})
+        )
+        return opener.open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+# 上述源码包的魔数（文件头），用于应对后缀被改错或缺失的情况
+_SOURCE_ARCHIVE_MAGIC = (b"\x1f\x8b", b"BZh", b"\xfd7zXZ")
+
+
+def _source_archive_hint(path):
+    """判断文件是否为源码（tar 系）压缩包并给出中文提示；不是则返回空串。"""
+    name = str(path).lower()
+    looks_source = name.endswith(_SOURCE_ARCHIVE_SUFFIXES)
+    if not looks_source:
+        try:
+            with open(path, "rb") as fp:
+                head = fp.read(6)
+            looks_source = any(head.startswith(m) for m in _SOURCE_ARCHIVE_MAGIC)
+        except OSError:
+            looks_source = False
+    if not looks_source:
+        return ""
+    return (
+        "该文件是源码压缩包（如 .tar.gz），里面是 Linux 源码，不是 Windows "
+        "可执行安装包，DevBox 无法安装它。\n"
+        "请使用「刷新版本列表」中列出的 Windows 版 .zip 安装包。"
+    )
+
 
 def download(url, dest, cb=None):
     """分块下载 url 到 dest 路径（dest 是文件完整路径，含文件名）。
@@ -114,7 +174,7 @@ def _download_once(url, dest, cb):
 
     request = urllib.request.Request(url, headers=headers)
     try:
-        resp = urllib.request.urlopen(request, timeout=_TIMEOUT)
+        resp = _open_request(request, _TIMEOUT)
     except urllib.error.HTTPError as exc:
         # 416 = 请求的 Range 不可满足：当本地文件已完整时（偏移==总大小）服务端会返回此状态，
         # 视为下载已完成，直接返回，避免不必要的重下或 416 异常。
@@ -169,6 +229,7 @@ def _content_length(resp):
 def unpack(zip_path, target_dir):
     """解压 zip_path 到 target_dir。
 
+    - 先识别源码（tar 系）压缩包并报出带指引的中文错误；
     - 解压前遍历 zipfile 成员，校验成员路径安全：使用 PurePosixPath / PureWindowsPath
       规范化后，拒绝包含 '..' 或绝对路径（如以 '/' 或盘符开头）的成员，非法则抛出
       ValueError，且不得解压任何文件（先整体校验再解压）；
@@ -177,6 +238,10 @@ def unpack(zip_path, target_dir):
     """
     zip_path = Path(zip_path)
     target_dir = Path(target_dir)
+
+    hint = _source_archive_hint(zip_path)
+    if hint:
+        raise ValueError(hint)
 
     try:
         with zipfile.ZipFile(zip_path) as zf:
@@ -226,6 +291,10 @@ def validate_zip_package(zip_path, markers=None):
     zip_path = Path(zip_path)
     if not zip_path.is_file():
         raise ValueError("文件不存在：%s" % zip_path)
+
+    hint = _source_archive_hint(zip_path)
+    if hint:
+        raise ValueError(hint)
 
     try:
         with zipfile.ZipFile(zip_path) as zf:
